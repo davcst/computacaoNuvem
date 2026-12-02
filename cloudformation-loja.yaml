@@ -1,0 +1,293 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'E-Commerce CloudStore - EC2 (:8080 Nginx + Gunicorn) + RDS PostgreSQL + S3 + Elastic IP'
+
+Parameters:
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: vockey
+    Description: Par de chaves SSH na AWS Academy
+
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: Instance Profile pre-existente da AWS Academy
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    AllowedPattern: '^[a-zA-Z0-9]+$'
+    ConstraintDescription: Use apenas letras e numeros (minimo 8 caracteres), sem caracteres especiais.
+    Description: Senha do RDS (apenas letras e numeros)
+
+  LatestAmiId:
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: '/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64'
+
+Resources:
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: CloudStore-VPC
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1Assoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2Assoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT, POST, HEAD]
+            AllowedOrigins: ['*']
+
+  MediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MediaBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublicReadMedia
+            Effect: Allow
+            Principal: '*'
+            Action: 's3:GetObject'
+            Resource: !Sub 'arn:aws:s3:::${MediaBucket}/*'
+
+  BackendSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite porta 8080 (rede UFS) e 22 (EC2 Instance Connect)
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite PostgreSQL (5432) apenas vindo da EC2
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref BackendSecurityGroup
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Sub-redes privadas do RDS
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+
+  RDSDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    Properties:
+      Engine: postgres
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: 20
+      StorageType: gp2
+      DBName: lojadb
+      MasterUsername: lojaadmin
+      MasterUserPassword: !Ref DBPassword
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 0
+
+  BackendEC2:
+    Type: AWS::EC2::Instance
+    DependsOn: RDSDatabase
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: t3.micro
+      KeyName: !Ref KeyName
+      IamInstanceProfile: !Ref InstanceProfileName
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: 0
+          SubnetId: !Ref PublicSubnet1
+          GroupSet:
+            - !Ref BackendSecurityGroup
+      Tags:
+        - Key: Name
+          Value: CloudStore-Backend
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+
+          # Cria 2 GB de swap para suportar o npm run build na t3.micro
+          dd if=/dev/zero of=/swapfile bs=128M count=16
+          chmod 600 /swapfile
+          mkswap /swapfile
+          swapon /swapfile
+          echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
+
+          dnf update -y
+          dnf install -y python3 python3-pip nginx nodejs22 nodejs22-npm unzip
+
+          mkdir -p /opt/loja /usr/share/nginx/html
+          python3 -m venv /opt/loja/venv
+          /opt/loja/venv/bin/pip install --upgrade pip
+          /opt/loja/venv/bin/pip install fastapi "uvicorn[standard]" gunicorn psycopg2-binary boto3 python-multipart
+
+          cat << EOF > /etc/systemd/system/loja-backend.service
+          [Unit]
+          Description=Gunicorn FastAPI CloudStore (4 Parallel Workers)
+          After=network.target
+
+          [Service]
+          WorkingDirectory=/opt/loja
+          Environment="DB_HOST=${RDSDatabase.Endpoint.Address}"
+          Environment="DB_PORT=5432"
+          Environment="DB_NAME=lojadb"
+          Environment="DB_USER=lojaadmin"
+          Environment="DB_PASS=${DBPassword}"
+          Environment="S3_BUCKET=${MediaBucket}"
+          Environment="AWS_REGION=${AWS::Region}"
+          ExecStart=/opt/loja/venv/bin/gunicorn main:app -w 4 -k uvicorn.workers.UvicornWorker --bind 127.0.0.1:8000
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          cat << 'EOF' > /etc/nginx/nginx.conf
+          user nginx;
+          worker_processes auto;
+          events { worker_connections 1024; }
+          http {
+              include /etc/nginx/mime.types;
+              default_type application/octet-stream;
+              client_max_body_size 15M;
+              server {
+                  listen 8080;
+                  server_name _;
+
+                  root /usr/share/nginx/html;
+                  index index.html;
+
+                  location /api/ {
+                      proxy_pass http://127.0.0.1:8000/api/;
+                      proxy_set_header Host $host;
+                      proxy_set_header X-Real-IP $remote_addr;
+                      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  }
+
+                  location / {
+                      try_files $uri $uri/ /index.html;
+                  }
+              }
+          }
+          EOF
+
+          systemctl daemon-reload
+          systemctl enable loja-backend
+          systemctl enable nginx
+          systemctl restart nginx
+
+  BackendElasticIP:
+    Type: AWS::EC2::EIP
+    DependsOn: AttachGateway
+    Properties:
+      Domain: vpc
+
+  BackendEIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt BackendElasticIP.AllocationId
+      InstanceId: !Ref BackendEC2
+
+Outputs:
+  StoreUrl:
+    Description: URL principal da loja na porta 8080
+    Value: !Sub 'http://${BackendElasticIP}:8080'
+
+  MediaBucketName:
+    Description: Bucket S3 criado para armazenar as fotos dos produtos
+    Value: !Ref MediaBucket
