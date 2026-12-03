@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: 'E-Commerce CloudStore - EC2 (:8080 Nginx + Gunicorn) + RDS PostgreSQL + S3 + Elastic IP'
+Description: 'Loja Online COMP NUVEM - EC2 (:8080 Nginx + Gunicorn) + RDS PostgreSQL + S3 + Elastic IP'
 
 Parameters:
   KeyName:
